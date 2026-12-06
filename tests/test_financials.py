@@ -47,13 +47,14 @@ class FinancialTests(unittest.TestCase):
         self.assertIsNone(result['profit'])
         self.assertIsNone(result['my_share'])
 
-    def test_effective_share_and_configurable_loss_sharing(self):
+    def test_effective_share_and_losses_net_against_share(self):
         o={'account_id':self.a,'order_id':'o3','created_at':'2026-02-01','currency':'GBP','proceeds':'10','refunds':'20','fees':'0','source_json':{'lineItems':[{'sku':'x'}]}}
         costs=[{'account_id':self.a,'order_id':'o3','sku':'x','kind':'product','amount':'1','currency':'GBP'}]
         history=[{'account_id':self.a,'effective_at':'2026-01-01','percent':'30'},{'account_id':self.a,'effective_at':'2026-02-01','percent':'60'}]
         base=app.calculate(o,costs,[],[{'id':self.a,'name':'A','share':'90','loss_sharing':0}],history)
         self.assertEqual(base['share'],'60')
-        self.assertEqual(base['my_share'],'0.00')
+        # A losing order reduces the share (net-profit share); it is no longer zeroed per order.
+        self.assertEqual(base['my_share'],'-6.60')
         shared=app.calculate(o,costs,[],[{'id':self.a,'name':'A','share':'90','loss_sharing':1}],history)
         self.assertEqual(shared['my_share'],'-6.60')
 

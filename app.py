@@ -398,8 +398,10 @@ def edit_account(aid):
     if mode not in ('dropshipping','low_stock') or threshold<0 or not share.is_finite() or share<0 or share>100:return jsonify(error='Choose a stock model, threshold of zero or more, and share from 0 to 100'),400
     effective_at=effective_date.isoformat()+'T00:00:00+00:00'
     with db() as c:
+        old=c.execute('SELECT share,loss_sharing FROM demo_stores WHERE id=?',(aid,)).fetchone()
+        share_changed=Decimal(old['share'] or '0')!=share or int(old['loss_sharing'] or 0)!=loss_sharing
         c.execute('UPDATE demo_stores SET name=?,fulfilment_mode=?,low_stock_threshold=?,share=?,loss_sharing=? WHERE id=?',(name,mode,threshold,str(share),loss_sharing,aid))
-        if not user.get('hide_share'):c.execute('INSERT INTO demo_share_history(store_id,percent,loss_sharing,effective_at) VALUES(?,?,?,?) ON CONFLICT(store_id,effective_at) DO UPDATE SET percent=excluded.percent,loss_sharing=excluded.loss_sharing',(aid,str(share),loss_sharing,effective_at))
+        if share_changed and not user.get('hide_share'):c.execute('INSERT INTO demo_share_history(store_id,percent,loss_sharing,effective_at) VALUES(?,?,?,?) ON CONFLICT(store_id,effective_at) DO UPDATE SET percent=excluded.percent,loss_sharing=excluded.loss_sharing',(aid,str(share),loss_sharing,effective_at))
     return jsonify(ok=True)
 
 @app.post('/api/costs')
@@ -532,7 +534,8 @@ def calculate(o,costs,defaults,accounts,history):
     loss_sharing=share_record.get('loss_sharing',account.get('loss_sharing',0)) if share_record else account.get('loss_sharing',0)
     if share is None: missing=True
     mine=Decimal(0) if profit is None or share is None else profit*Decimal(share)/100
-    if profit is not None and profit<0 and not loss_sharing: mine=Decimal(0)
+    # Share is a % of net profit: losing orders reduce it like any other cost. (Loss sharing used to zero them per order,
+    # which overstated the share by ignoring every loss.)
     return {'account':account.get('name','Unknown'),'product':money(sums['product']),'fulfilment':money(sums['fulfilment']),'other':money(sums['other']),'profit':money(profit) if not missing else None,'share':share,'my_share':money(mine) if not missing else None,'missing':missing}
 
 # ---------------------------------------------------------------- live eBay
