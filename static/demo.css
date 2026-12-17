@@ -60,3 +60,5 @@
   .table-wrap:has(#orders),.lst-wrap,.item-costs-wrap{max-height:70vh}
   .ins-alerts{max-height:none}
 }
+.ae-block{margin-top:18px;padding-top:14px;border-top:1px solid rgba(0,0,0,.08)}
+.ae-block h3{margin:0 0 4px;font-size:15px}

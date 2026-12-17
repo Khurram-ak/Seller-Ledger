@@ -59,3 +59,21 @@ node --check static/app.js
 ```
 
 Tests cover decimal calculations, refund/fee/cost handling, missing-cost behavior, loss-sharing, account namespace/idempotency, SKU cost isolation, manager stock-rule upserts, authentication, client store isolation, and export ID tampering.
+
+## AliExpress connection (DS API, connection only)
+
+Connects one AliExpress account to a Seller Ledger store so later features can read supplier data.
+It does **not** place orders, make payments or change costs/profit. Enabled only for store id 5
+(khurrama98), set with `ALIEXPRESS_STORE_IDS`; the server enforces this.
+
+Setup:
+1. In the AliExpress Open Platform console (openservice.aliexpress.com), open your DS app and set the
+   callback URL to exactly `https://ledger.nerve-ai.co.uk/api/aliexpress/callback`.
+2. On the server, add `ALIEXPRESS_APP_KEY`, `ALIEXPRESS_APP_SECRET`, `ALIEXPRESS_REDIRECT_URI` (same URL)
+   and `ALIEXPRESS_STORE_IDS=5` to `.env` (`TOKEN_ENCRYPTION_KEY` is already set), then restart.
+3. Sign in as manager → eBay connections panel → AliExpress connection → **Connect AliExpress**.
+   The status shows **Connected** only after `aliexpress.ds.member.benefit.get` (read-only) succeeds.
+
+Notes: tokens are Fernet-encrypted; the OAuth state is random, single-use, 10-minute, and bound to
+the user and browser session. AliExpress documents no revoke API, so **Disconnect** deletes the local
+credentials; remove the app's access in your AliExpress account to revoke it on their side.

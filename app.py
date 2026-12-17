@@ -1,6 +1,10 @@
 import csv
+import hashlib
+import hmac
 import io
 import json
+import logging
+import re
 import os
 import secrets
 import sqlite3
@@ -84,6 +88,9 @@ def init_db():
         if not c.execute('SELECT 1 FROM schema_migrations WHERE version=9').fetchone():
             with open(os.path.join(ROOT,'migrations','009_hide_share.sql'),encoding='utf-8') as f:c.executescript(f.read())
             c.execute('INSERT INTO schema_migrations(version,applied_at) VALUES(9,?)',(now(),))
+        if not c.execute('SELECT 1 FROM schema_migrations WHERE version=10').fetchone():
+            with open(os.path.join(ROOT,'migrations','010_aliexpress_auth.sql'),encoding='utf-8') as f:c.executescript(f.read())
+            c.execute('INSERT INTO schema_migrations(version,applied_at) VALUES(10,?)',(now(),))
         # Seed a fresh database once. Never recreate defaults when an owner has
         # renamed or removed their accounts.
         if c.execute('SELECT COUNT(*) FROM accounts').fetchone()[0] == 0:
@@ -298,6 +305,7 @@ def build_demo_state(user):
     ids=visible_store_ids(user['id']); live=live_mode()
     base={'user':{'name':user['display_name'],'role':user['role'],'hide_share':bool(user.get('hide_share'))},'dataset':'LIVE EBAY' if live else 'SYNTHETIC DEMO','live':live,'csrf':session.get('csrf')}
     if user['role']=='manager':base['ebay']=ebay_status()
+    if user['role']=='manager':base['aliexpress']=ae_status(user)
     if not ids:
         if user['role']=='manager':base['clients']=client_access([])
         return {**base,'stores':[],'orders':[],'costs':[],'defaults':[],'history':[]}
@@ -901,6 +909,236 @@ def sync(aid):
     try:count=sync_store(aid)
     except Exception as e:return jsonify(error=str(e)[:400]),502
     return jsonify(ok=True,orders=count)
+
+# ---------------------------------------------------------------- AliExpress (DS) authorisation
+# Connection only: no orders, payments or cost changes. Verified against the official docs
+# (openservice.aliexpress.com, docIds 1364 "seller authorization" and 1366 "HTTP request/signature"):
+#   authorize: https://api-sg.aliexpress.com/oauth/authorize?response_type=code&force_auth=true&redirect_uri=&client_id=
+#   token:     /rest/auth/token/create (code)   refresh: /rest/auth/token/refresh (refresh_token)
+#   expires_in / refresh_expires_in are seconds; refresh allowed only when refresh_expires_in > 0.
+#   sign: HMAC-SHA256(app_secret) over [api path for /rest] + sorted key+value pairs, uppercase hex.
+# Not documented (so not used): any token revoke endpoint; the exact error envelope; `state` echo.
+AE_GATEWAY='https://api-sg.aliexpress.com'
+AE_STATE_TTL=timedelta(minutes=10)
+AE_RETURN_PATHS={'/'}                       # only internal destinations after the callback
+AE_VERIFY_METHOD='aliexpress.ds.member.benefit.get'   # documented read-only DS query, no parameters
+AE_REFRESH_LOCK=threading.Lock()
+
+def ae_store_ids():
+    """Stores allowed to use AliExpress, by database id (khurrama98 = 5). Not a name match."""
+    raw=os.getenv('ALIEXPRESS_STORE_IDS','5')
+    return {int(x) for x in raw.split(',') if x.strip().isdigit()}
+
+def ae_config_missing():
+    return [k for k in ('ALIEXPRESS_APP_KEY','ALIEXPRESS_APP_SECRET','ALIEXPRESS_REDIRECT_URI','TOKEN_ENCRYPTION_KEY') if not os.getenv(k)]
+
+def ae_sign(params,api_path=None):
+    """Official signing: optional API path prefix (system /rest interfaces), then sorted key+value pairs."""
+    base=(api_path or '')+''.join(k+str(params[k]) for k in sorted(params))
+    return hmac.new(os.getenv('ALIEXPRESS_APP_SECRET','').encode(),base.encode(),hashlib.sha256).hexdigest().upper()
+
+def ae_redact(text):
+    """Remove secrets/tokens/codes from any text that might reach logs or the UI."""
+    text=str(text or '')
+    for k in ('ALIEXPRESS_APP_SECRET','ALIEXPRESS_APP_KEY'):
+        v=os.getenv(k)
+        if v and len(v)>=4:text=text.replace(v,'[redacted]')
+    text=re.sub(r'(?i)(access_token|refresh_token|code|sign|app_secret)(["\'=:\s]+)[^&"\'\s,}]+',r'\1\2[redacted]',text)
+    return text[:300]
+
+class AEError(Exception):
+    """Safe-to-display AliExpress failure (never contains tokens, codes or secrets)."""
+
+def ae_call(api_path=None,method=None,extra=None,access_token=None):
+    params={'app_key':os.getenv('ALIEXPRESS_APP_KEY',''),'timestamp':str(int(time.time()*1000)),'sign_method':'sha256',**(extra or {})}
+    if access_token:params['access_token']=access_token
+    if method:
+        params['method']=method
+        params['sign']=ae_sign(params); url=AE_GATEWAY+'/sync'
+    else:
+        params['sign']=ae_sign(params,api_path); url=AE_GATEWAY+'/rest'+api_path
+    try:r=requests.post(url,data=params,timeout=30)   # POST keeps codes/tokens out of URLs (docs: all APIs accept POST)
+    except requests.RequestException:raise AEError('Could not reach AliExpress. Try again later.')
+    try:body=r.json()
+    except ValueError:raise AEError(f'AliExpress returned an unexpected response (HTTP {r.status_code}).')
+    if not isinstance(body,dict):raise AEError('AliExpress returned an unexpected response.')
+    err=body.get('error_response')
+    if r.status_code>=400 or err or (not method and str(body.get('code','0'))!='0'):
+        e=err if isinstance(err,dict) else body
+        raise AEError(ae_redact(f"AliExpress error {e.get('code','')}: {e.get('msg') or e.get('message') or 'request rejected'}"))
+    return body
+
+def ae_expiry(seconds):
+    try:s=int(seconds or 0)
+    except (TypeError,ValueError):s=0
+    return (datetime.now(timezone.utc)+timedelta(seconds=s)).isoformat() if s>0 else None
+
+def ae_save_tokens(c,store_id,p,user_id=None):
+    if not p.get('access_token'):raise AEError('AliExpress did not return an access token.')
+    refreshable=1 if (str(p.get('refresh_expires_in') or '0').isdigit() and int(p.get('refresh_expires_in') or 0)>0 and p.get('refresh_token')) else 0
+    vals=dict(access_token=encrypt(p['access_token']),refresh_token=encrypt(p['refresh_token']) if p.get('refresh_token') else None,
+              access_expires=ae_expiry(p.get('expires_in')),refresh_expires=ae_expiry(p.get('refresh_expires_in')),refreshable=refreshable,
+              ae_user_nick=str(p.get('user_nick') or '')[:80] or None,ae_seller_id=str(p.get('seller_id') or '')[:40] or None,
+              ae_account_platform=str(p.get('account_platform') or '')[:40] or None,updated_at=now())
+    if user_id is not None:  # new authorisation: replace the row, status pending until verified
+        c.execute('DELETE FROM aliexpress_connections WHERE store_id=?',(store_id,))
+        c.execute('''INSERT INTO aliexpress_connections(store_id,user_id,status,access_token,refresh_token,access_expires,refresh_expires,refreshable,ae_user_nick,ae_seller_id,ae_account_platform,connected_at,updated_at)
+                     VALUES(?,?,'pending',?,?,?,?,?,?,?,?,?,?)''',(store_id,user_id,vals['access_token'],vals['refresh_token'],vals['access_expires'],vals['refresh_expires'],vals['refreshable'],vals['ae_user_nick'],vals['ae_seller_id'],vals['ae_account_platform'],vals['updated_at'],vals['updated_at']))
+    else:
+        # Docs: refresh returns a new refresh_token (keep the latest); its lifetime is not reset.
+        c.execute('UPDATE aliexpress_connections SET access_token=?,refresh_token=COALESCE(?,refresh_token),access_expires=?,refreshable=?,updated_at=?,refresh_lock_until=NULL WHERE store_id=?',
+                  (vals['access_token'],vals['refresh_token'],vals['access_expires'],vals['refreshable'],vals['updated_at'],store_id))
+
+def ae_access_token(store_id):
+    """A valid access token, refreshing (30 min early, per the docs) when allowed. One refresh at a time."""
+    with db() as c:row=c.execute('SELECT * FROM aliexpress_connections WHERE store_id=?',(store_id,)).fetchone()
+    if not row or not row['access_token']:raise AEError('AliExpress is not connected.')
+    nowt=datetime.now(timezone.utc)
+    exp=datetime.fromisoformat(row['access_expires']) if row['access_expires'] else nowt
+    if exp>nowt+timedelta(minutes=30):return decrypt(row['access_token'])
+    rexp=datetime.fromisoformat(row['refresh_expires']) if row['refresh_expires'] else nowt
+    if not row['refreshable'] or not row['refresh_token'] or rexp<=nowt:
+        if exp>nowt:return decrypt(row['access_token'])
+        raise AEError('AliExpress authorisation has expired. Reconnect AliExpress.')
+    with AE_REFRESH_LOCK:
+        lease=(nowt+timedelta(seconds=60)).isoformat()
+        with db() as c:  # cross-process lease: only the request that wins this update refreshes
+            won=c.execute('UPDATE aliexpress_connections SET refresh_lock_until=? WHERE store_id=? AND updated_at=? AND (refresh_lock_until IS NULL OR refresh_lock_until<?)',(lease,store_id,row['updated_at'],nowt.isoformat())).rowcount
+        if not won:
+            with db() as c:fresh=c.execute('SELECT access_token,access_expires FROM aliexpress_connections WHERE store_id=?',(store_id,)).fetchone()
+            if fresh and fresh['access_expires'] and datetime.fromisoformat(fresh['access_expires'])>nowt:return decrypt(fresh['access_token'])
+            raise AEError('AliExpress token refresh is already in progress. Try again shortly.')
+        try:
+            p=ae_call('/auth/token/refresh',extra={'refresh_token':decrypt(row['refresh_token'])})
+            with db() as c:ae_save_tokens(c,store_id,p)
+            return p['access_token']
+        except Exception as e:
+            with db() as c:c.execute("UPDATE aliexpress_connections SET refresh_lock_until=NULL,status='error',last_error=?,updated_at=? WHERE store_id=?",
+                                     (str(e) if isinstance(e,AEError) else 'Token refresh failed.',now(),store_id))
+            if isinstance(e,AEError):raise
+            raise AEError('Token refresh failed.')
+
+def ae_verify(store_id):
+    """Mark connected only after a documented read-only DS call accepts the token."""
+    try:
+        ae_call(method=AE_VERIFY_METHOD,access_token=ae_access_token(store_id))
+        with db() as c:c.execute("UPDATE aliexpress_connections SET status='connected',verified_at=?,last_error=NULL,updated_at=? WHERE store_id=?",(now(),now(),store_id))
+        return True
+    except AEError as e:
+        with db() as c:c.execute("UPDATE aliexpress_connections SET status='error',last_error=?,updated_at=? WHERE store_id=?",('Verification failed: '+str(e),now(),store_id))
+        return False
+
+def ae_status(user):
+    enabled=sorted(ae_store_ids() & set(allowed_store_ids(user['id'])))
+    out={'configured':not ae_config_missing(),'missing':ae_config_missing(),'stores':[]}
+    with db() as c:
+        for sid in enabled:
+            s=c.execute("SELECT id,name FROM demo_stores WHERE id=? AND source='ebay'",(sid,)).fetchone()
+            if not s:continue
+            r=c.execute('SELECT status,access_expires,refresh_expires,refreshable,ae_user_nick,verified_at,last_error,connected_at FROM aliexpress_connections WHERE store_id=?',(sid,)).fetchone()
+            item={'store_id':s['id'],'store':s['name'],'state':'disconnected'}
+            if r:
+                nowt=datetime.now(timezone.utc)
+                acc_ok=bool(r['access_expires']) and datetime.fromisoformat(r['access_expires'])>nowt
+                ref_ok=bool(r['refreshable']) and bool(r['refresh_expires']) and datetime.fromisoformat(r['refresh_expires'])>nowt
+                state={'connected':'connected','pending':'error','error':'error'}[r['status']]
+                if state=='connected' and not acc_ok and not ref_ok:state='expired'
+                item.update(state=state,nick=r['ae_user_nick'],verified_at=r['verified_at'],error=r['last_error'] if state=='error' else None,
+                            access_expires=r['access_expires'],refresh_expires=r['refresh_expires'],connected_at=r['connected_at'])
+            out['stores'].append(item)
+    return out
+
+def ae_session_hash():
+    session.setdefault('ae_nonce',secrets.token_urlsafe(24))
+    return hashlib.sha256(session['ae_nonce'].encode()).hexdigest()
+
+def ae_store_check(user,store_id):
+    if store_id not in ae_store_ids():return 'AliExpress is not enabled for this store.'
+    if not allowed_store(user,store_id):return 'Store not found'
+    return None
+
+@app.post('/api/aliexpress/connect')
+@manager_required
+def ae_connect():
+    user=current_user()
+    try:store_id=int((request.get_json(silent=True) or {}).get('store_id'))
+    except (TypeError,ValueError):return jsonify(error='Invalid store'),400
+    problem=ae_store_check(user,store_id)
+    if problem:return jsonify(error=problem),(404 if problem=='Store not found' else 403)
+    missing=ae_config_missing()
+    if missing:return jsonify(error='Set these on the server and restart: '+', '.join(missing)),400
+    state=secrets.token_urlsafe(32)
+    with db() as c:
+        c.execute('DELETE FROM aliexpress_oauth_states WHERE expires_at<?',(now(),))
+        c.execute('INSERT INTO aliexpress_oauth_states(state_hash,user_id,store_id,session_hash,return_to,expires_at) VALUES(?,?,?,?,?,?)',
+                  (hashlib.sha256(state.encode()).hexdigest(),user['id'],store_id,ae_session_hash(),'/',(datetime.now(timezone.utc)+AE_STATE_TTL).isoformat()))
+    q={'response_type':'code','force_auth':'true','redirect_uri':os.getenv('ALIEXPRESS_REDIRECT_URI'),'client_id':os.getenv('ALIEXPRESS_APP_KEY'),'state':state}
+    return jsonify(url=AE_GATEWAY+'/oauth/authorize?'+urlencode(q))
+
+def ae_result(ok,message,status=200):
+    return render_template('oauth_result.html',ok=ok,message=message,provider='AliExpress'),status
+
+@app.get('/api/aliexpress/callback')
+def ae_callback():
+    user=current_user()
+    if not user:return ae_result(False,'Sign in to Seller Ledger first, then click "Connect AliExpress" again.',401)
+    if user['role']!='manager':return ae_result(False,'Manager role required.',403)
+    state=request.args.get('state','')
+    if not state:return ae_result(False,'AliExpress did not return the security check (state). Nothing was saved. Try "Connect AliExpress" again.',400)
+    h=hashlib.sha256(state.encode()).hexdigest()
+    with db() as c:
+        row=c.execute('SELECT * FROM aliexpress_oauth_states WHERE state_hash=?',(h,)).fetchone()
+        # Burn the state before anything else so it can never be replayed, even if the exchange fails.
+        used=c.execute('UPDATE aliexpress_oauth_states SET used_at=? WHERE state_hash=? AND used_at IS NULL',(now(),h)).rowcount if row else 0
+    if not row:return ae_result(False,'This AliExpress sign-in link is not recognised. Click "Connect AliExpress" again.',400)
+    if not used:return ae_result(False,'This AliExpress sign-in link was already used. Click "Connect AliExpress" again.',400)
+    if datetime.fromisoformat(row['expires_at'])<=datetime.now(timezone.utc):return ae_result(False,'This AliExpress sign-in link expired. Click "Connect AliExpress" again.',400)
+    if row['user_id']!=user['id'] or not secrets.compare_digest(row['session_hash'],ae_session_hash()):
+        return ae_result(False,'This AliExpress sign-in was started by a different user or browser session. Nothing was saved.',403)
+    problem=ae_store_check(user,row['store_id'])
+    if problem:return ae_result(False,problem,403)
+    if request.args.get('error'):return ae_result(False,'AliExpress access was not granted (consent declined or cancelled). Nothing was saved.',400)
+    code=request.args.get('code','')
+    if not code:return ae_result(False,'AliExpress did not return an authorisation code. Nothing was saved.',400)
+    try:
+        p=ae_call('/auth/token/create',extra={'code':code})
+        with db() as c:ae_save_tokens(c,row['store_id'],p,user_id=user['id'])
+    except AEError as e:return ae_result(False,'Could not finish connecting AliExpress. '+str(e),502)
+    except Exception:return ae_result(False,'Could not finish connecting AliExpress (unexpected response). Nothing usable was saved.',502)
+    ae_verify(row['store_id'])  # status shows connected only if this read-only call succeeds
+    target=row['return_to'] if row['return_to'] in AE_RETURN_PATHS else '/'
+    return redirect(target+'#aliexpress')
+
+@app.post('/api/aliexpress/<int:store_id>/verify')
+@manager_required
+def ae_verify_route(store_id):
+    problem=ae_store_check(current_user(),store_id)
+    if problem:return jsonify(error=problem),(404 if problem=='Store not found' else 403)
+    with db() as c:
+        if not c.execute('SELECT 1 FROM aliexpress_connections WHERE store_id=?',(store_id,)).fetchone():return jsonify(error='AliExpress is not connected.'),400
+    ok=ae_verify(store_id)
+    with db() as c:err=c.execute('SELECT last_error FROM aliexpress_connections WHERE store_id=?',(store_id,)).fetchone()['last_error']
+    return (jsonify(ok=True),200) if ok else (jsonify(error=err),502)
+
+@app.post('/api/aliexpress/<int:store_id>/disconnect')
+@manager_required
+def ae_disconnect(store_id):
+    problem=ae_store_check(current_user(),store_id)
+    if problem:return jsonify(error=problem),(404 if problem=='Store not found' else 403)
+    # AliExpress documents no token-revoke API, so credentials are deleted locally;
+    # remove the app's access in your AliExpress account to revoke it on their side.
+    with db() as c:
+        c.execute('DELETE FROM aliexpress_connections WHERE store_id=?',(store_id,))
+        c.execute('DELETE FROM aliexpress_oauth_states WHERE store_id=?',(store_id,))
+    return jsonify(ok=True,revoked_remotely=False)
+
+class _RedactAECallback(logging.Filter):
+    """Keep ?code=&state= out of the dev-server access log."""
+    def filter(self,record):
+        if '/api/aliexpress/callback' in str(record.getMessage()):
+            record.msg=re.sub(r'/api/aliexpress/callback\?\S*','/api/aliexpress/callback?[redacted]',str(record.getMessage()));record.args=()
+        return True
+logging.getLogger('werkzeug').addFilter(_RedactAECallback())
 
 @app.get('/health')
 def health():return jsonify(status='ok')

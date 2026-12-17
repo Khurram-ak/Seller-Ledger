@@ -82,6 +82,26 @@ window.initEbay=function(data){
     location.reload();
   });
 
+  // AliExpress (connection only). Server decides which stores may connect.
+  const ae=data.aliexpress;
+  if(ae){
+    const AE_LABEL={connected:['ins-ok','Connected'],expired:['ins-warn','Expired, reconnect required'],error:['ins-bad','Error'],disconnected:['ins-warn','Not connected']};
+    $('#ae-config').innerHTML=ae.configured?'<span class="muted">Read-only authorisation. Seller Ledger does not place orders or make payments.</span>':`<span class="ins-badge ins-bad">Not configured</span> <span class="muted">Set on the server: ${ae.missing.map(esc).join(', ')}</span>`;
+    $('#ae-stores').innerHTML=ae.stores.length?ae.stores.map(s=>{const [cls,label]=AE_LABEL[s.state]||AE_LABEL.error;
+      const info=s.state==='disconnected'?'':`<small>${s.nick?'AliExpress user '+esc(s.nick)+' · ':''}${s.verified_at?'verified '+ago(s.verified_at):'not verified'}${s.access_expires?' · token expires '+esc(new Date(s.access_expires).toLocaleDateString()):''}</small>`;
+      const btns=s.state==='disconnected'?`<button class="button primary" data-ae-connect="${s.store_id}" ${ae.configured?'':'disabled'}>Connect AliExpress</button>`
+        :`${s.state==='connected'?`<button class="button" data-ae-verify="${s.store_id}">Check connection</button>`:`<button class="button" data-ae-connect="${s.store_id}" ${ae.configured?'':'disabled'}>Reconnect</button>`}<button class="button" data-ae-disconnect="${s.store_id}">Disconnect</button>`;
+      return `<div class="compare-row"><div><b>${esc(s.store)}</b>${info}${s.error?`<small class="ins-cell-bad">${esc(s.error)}</small>`:''}</div><div><span class="ins-badge ${cls}">${label}</span></div><div class="ebay-actions">${btns}</div></div>`;}).join('')
+      :'<p class="muted">AliExpress is not enabled for your stores.</p>';
+    $('#ae-stores').addEventListener('click',async e=>{
+      const b=e.target.closest('button');if(!b)return;b.disabled=true;
+      if(b.dataset.aeConnect){const r=await post('/api/aliexpress/connect',{store_id:+b.dataset.aeConnect});if(!r.ok){b.disabled=false;return fail(r);}location.href=(await r.json()).url;return;}
+      if(b.dataset.aeVerify){const r=await post(`/api/aliexpress/${b.dataset.aeVerify}/verify`);if(!r.ok)await fail(r);else alert('AliExpress connection is working.');location.reload();return;}
+      if(b.dataset.aeDisconnect){if(!confirm('Disconnect AliExpress? Saved credentials are deleted here. To fully revoke access, also remove the app in your AliExpress account.')){b.disabled=false;return;}
+        const r=await post(`/api/aliexpress/${b.dataset.aeDisconnect}/disconnect`);if(!r.ok)return fail(r);location.reload();}
+    });
+  }
+
   // Client access
   const clients=data.clients||[],stores=data.stores;
   const access=$('#client-access');
